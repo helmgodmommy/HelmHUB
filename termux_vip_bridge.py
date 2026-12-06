@@ -15,7 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 PORT = 18492
-DEBOUNCE_SEC = 4.5
+DEBOUNCE_SEC = 18.0
+DEFAULT_JOIN_DELAY_SEC = 3.0
 WATCHDOG_DEFAULT_TIMEOUT = 120.0
 WATCHDOG_RETRY_GAP = 75.0
 
@@ -53,13 +54,27 @@ def acquire_termux_wakelock() -> None:
             print(f"[VIP Bridge] Wake-lock warning: {exc}")
 
 
-def launch_android_uri(uri: str, source: str = "join-vip") -> bool:
+def launch_android_uri(uri: str, delay_sec: float = 0.0, source: str = "join-vip") -> bool:
+    if delay_sec > 0:
+        print(f"[VIP Bridge] ({source}) Cho {delay_sec:.1f}s de Roblox dong phien cu an toan (tranh crash)...")
+        time.sleep(delay_sec)
+
     commands = []
     if shutil.which("termux-open-url"):
         commands.append(["termux-open-url", uri])
     if shutil.which("am"):
-        commands.append(["am", "start", "--user", "0", "-a", "android.intent.action.VIEW", "-d", uri])
-        commands.append(["am", "start", "-a", "android.intent.action.VIEW", "-d", uri])
+        commands.append([
+            "am", "start", "--user", "0",
+            "-a", "android.intent.action.VIEW",
+            "-f", "0x14000000",
+            "-d", uri,
+        ])
+        commands.append([
+            "am", "start",
+            "-a", "android.intent.action.VIEW",
+            "-f", "0x14000000",
+            "-d", uri,
+        ])
     if shutil.which("xdg-open"):
         commands.append(["xdg-open", uri])
 
@@ -69,7 +84,7 @@ def launch_android_uri(uri: str, source: str = "join-vip") -> bool:
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=6,
+                timeout=8,
                 text=True,
             )
             err_txt = (res.stderr or "").strip()
@@ -120,7 +135,8 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                 now = time.monotonic()
 
                 with STATE_LOCK:
-                    STATE["last_heartbeat_at"] = now
+                    if now > STATE["last_heartbeat_at"]:
+                        STATE["last_heartbeat_at"] = now
                     if uri:
                         was_armed = STATE["armed"]
                         STATE["target_uri"] = uri
@@ -129,7 +145,7 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                         STATE["share_code"] = share_code
                         STATE["armed"] = True
                         if not was_armed:
-                            print(f"[VIP Bridge] Da dong bo Link VIP tu Script -> san sang bao ve AFK!")
+                            print("[VIP Bridge] Da dong bo Link VIP tu Script -> san sang bao ve AFK!")
 
                 self.send_json(200, {"ok": True, "status": "OK"})
                 return
@@ -138,6 +154,12 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                 place_id = first("placeId")
                 link_code = first("linkCode")
                 share_code = first("shareCode")
+                delay_raw = first("delay")
+                try:
+                    delay_sec = max(0.0, min(10.0, float(delay_raw))) if delay_raw != "" else DEFAULT_JOIN_DELAY_SEC
+                except ValueError:
+                    delay_sec = DEFAULT_JOIN_DELAY_SEC
+
                 uri = build_roblox_uri(place_id, link_code, share_code)
                 if not uri:
                     self.send_json(400, {"ok": False, "error": "Invalid placeId, linkCode, or shareCode"})
@@ -150,14 +172,18 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                     STATE["link_code"] = link_code
                     STATE["share_code"] = share_code
                     STATE["armed"] = True
-                    STATE["last_heartbeat_at"] = now
+                    STATE["last_heartbeat_at"] = now + delay_sec + 30.0
                     if (now - STATE["last_launch_at"]) < DEBOUNCE_SEC:
                         self.send_json(200, {"ok": True, "status": "OK_DEBOUNCED", "uri": uri})
                         return
                     STATE["last_launch_at"] = now
 
-                threading.Thread(target=launch_android_uri, args=(uri, "join-vip"), daemon=True).start()
-                self.send_json(200, {"ok": True, "status": "OK", "uri": uri})
+                threading.Thread(
+                    target=launch_android_uri,
+                    args=(uri, delay_sec, "join-vip"),
+                    daemon=True,
+                ).start()
+                self.send_json(200, {"ok": True, "status": "OK", "uri": uri, "delay": delay_sec})
                 return
 
             self.send_json(404, {"ok": False, "error": "Not Found"})
@@ -177,13 +203,13 @@ def watchdog_loop(timeout_sec: float) -> None:
             since_wd = now - STATE["last_watchdog_launch_at"]
             if elapsed >= timeout_sec and since_wd >= WATCHDOG_RETRY_GAP:
                 uri_to_launch = STATE["target_uri"]
-                STATE["last_heartbeat_at"] = now
+                STATE["last_heartbeat_at"] = now + 30.0
                 STATE["last_watchdog_launch_at"] = now
                 STATE["last_launch_at"] = now
 
         if uri_to_launch:
             print(f"[Watchdog] Khong nhan heartbeat > {int(timeout_sec)}s (Vang game / Disconnect) -> Mo lai VIP!")
-            launch_android_uri(uri_to_launch, "watchdog")
+            launch_android_uri(uri_to_launch, 0.0, "watchdog")
 
 
 def main() -> None:
@@ -200,7 +226,7 @@ def main() -> None:
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), VipBridgeHandler)
     print("==============================================================")
-    print("  HelmHub ACX | Termux VIP Server Bridge (Android Mobile)")
+    print("  HelmHub ACX | Termux VIP Server Bridge v2 (Anti-Crash)")
     print(f"  Listening on http://127.0.0.1:{args.port}")
     if not args.no_watchdog:
         print(f"  Crash/Disconnect Watchdog: ON (timeout {int(args.timeout)}s)")
