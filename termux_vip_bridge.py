@@ -18,11 +18,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
-VERSION = "2.3"
+VERSION = "2.5"
 PORT = 18492
 DEBOUNCE_SEC = 18.0
 DEFAULT_JOIN_DELAY_SEC = 3.0
-WATCHDOG_DEFAULT_TIMEOUT = 60.0
+WATCHDOG_DEFAULT_TIMEOUT = 120.0
+WATCHDOG_RUN_MODE_TIMEOUT = 240.0
 WATCHDOG_RETRY_GAP = 45.0
 WATCHDOG_MAX_GAP = 600.0
 WATCHDOG_MAX_FAILS = 8
@@ -44,7 +45,32 @@ STATE = {
     "package_name": "",
     "force_stop": False,
     "watchdog_fails": 0,
+    "last_mode": "",
+    "crash_only": False,
 }
+
+
+def is_android_app_running(package_name: str):
+    pkg = (package_name or "").strip() or "com.roblox.client"
+    for tool_cmd in (["pidof", pkg], ["pgrep", "-f", pkg]):
+        exe = shutil.which(tool_cmd[0])
+        if not exe:
+            continue
+        try:
+            res = subprocess.run(
+                [exe] + tool_cmd[1:],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=3,
+                text=True,
+                errors="replace",
+            )
+            out = (res.stdout or "").strip()
+            if res.returncode == 0 and any(tok.isdigit() for tok in out.split()):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def build_roblox_uri(place_id: str, link_code: str, share_code: str) -> str:
@@ -271,6 +297,7 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                         "version": VERSION,
                         "pid": os.getpid(),
                         "armed": STATE["armed"],
+                        "last_mode": STATE["last_mode"],
                         "target_uri": STATE["target_uri"],
                         "last_heartbeat_ago_sec": round(now - hb_at, 1) if hb_at > 0 else None,
                         "last_launch_ago_sec": round(now - launch_at, 1) if launch_at > 0 else None,
@@ -283,19 +310,23 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                 if first("stop") == "1":
                     with STATE_LOCK:
                         STATE["armed"] = False
-                    print("[VIP Bridge] Heartbeat disarmed (Script Unloaded).")
+                        STATE["last_mode"] = ""
+                    print("[VIP Bridge] Heartbeat disarmed (Auto-Return OFF / Script Unloaded).")
                     self.send_json(200, {"ok": True, "status": "STOPPED"})
                     return
 
                 place_id = first("placeId")
                 link_code = first("linkCode")
                 share_code = first("shareCode")
+                mode_str = first("mode").lower()
                 uri = build_roblox_uri(place_id, link_code, share_code)
                 now = time.monotonic()
 
                 saved_uri = ""
                 with STATE_LOCK:
                     STATE["watchdog_fails"] = 0
+                    if mode_str:
+                        STATE["last_mode"] = mode_str
                     if now > STATE["last_heartbeat_at"]:
                         STATE["last_heartbeat_at"] = now
                     if uri:
@@ -318,6 +349,11 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path == "/join-vip":
+                with STATE_LOCK:
+                    crash_only = bool(STATE.get("crash_only"))
+                if crash_only:
+                    self.send_json(200, {"ok": False, "status": "SKIPPED_CRASH_ONLY"})
+                    return
                 place_id = first("placeId")
                 link_code = first("linkCode")
                 share_code = first("shareCode")
@@ -395,8 +431,10 @@ def _watchdog_loop_inner(timeout_sec: float) -> None:
                 continue
             elapsed = now - STATE["last_heartbeat_at"]
             since_wd = now - STATE["last_watchdog_launch_at"]
+            mode_now = STATE.get("last_mode", "")
+            effective_timeout = max(timeout_sec, WATCHDOG_RUN_MODE_TIMEOUT) if mode_now not in ("", "overworld", "lobby") else timeout_sec
             retry_gap = min(WATCHDOG_MAX_GAP, WATCHDOG_RETRY_GAP * (2 ** min(STATE["watchdog_fails"], 5)))
-            if elapsed >= timeout_sec and since_wd >= retry_gap:
+            if elapsed >= effective_timeout and since_wd >= retry_gap:
                 if STATE["watchdog_fails"] >= WATCHDOG_MAX_FAILS:
                     STATE["armed"] = False
                     give_up = True
@@ -413,8 +451,14 @@ def _watchdog_loop_inner(timeout_sec: float) -> None:
             print(f"[Watchdog] Da mo lai {WATCHDOG_MAX_FAILS} lan ma Script van khong gui heartbeat -> TAM DUNG watchdog.")
             print("[Watchdog] Kiem tra: Script co chay & bat 'Auto-Return VIP'? Executor co cho HttpGet 127.0.0.1? Heartbeat moi se tu bat lai.")
         elif uri_to_launch:
-            print(f"[Watchdog] Khong nhan heartbeat > {int(timeout_sec)}s (Vang game / Crash) -> Mo lai VIP! (lan {fails}/{WATCHDOG_MAX_FAILS})")
-            launch_android_uri(uri_to_launch, 0.0, "watchdog", pkg, fstop)
+            if is_android_app_running(pkg):
+                with STATE_LOCK:
+                    STATE["last_heartbeat_at"] = time.monotonic()
+                    STATE["watchdog_fails"] = 0
+                print(f"[Watchdog] Roblox ({pkg or 'com.roblox.client'}) van dang chay -> Bo qua, KHONG keo vao PS!")
+            else:
+                print(f"[Watchdog] Khong nhan heartbeat > {int(timeout_sec)}s & khong thay app chay (Vang Roblox / Crash) -> Mo lai VIP! (lan {fails}/{WATCHDOG_MAX_FAILS})")
+                launch_android_uri(uri_to_launch, 0.0, "watchdog", pkg, fstop)
 
 
 def read_pid_file() -> int:
@@ -509,12 +553,13 @@ def bind_server_with_replace(port: int, allow_replace: bool) -> QuietServer:
 def main() -> None:
     parser = argparse.ArgumentParser(description="HelmHub ACX Termux VIP Bridge")
     parser.add_argument("--port", type=int, default=PORT, help="Local port (default: 18492)")
-    parser.add_argument("--timeout", type=float, default=WATCHDOG_DEFAULT_TIMEOUT, help="Heartbeat timeout sec (default: 60)")
+    parser.add_argument("--timeout", type=float, default=WATCHDOG_DEFAULT_TIMEOUT, help="Heartbeat timeout sec (default: 120)")
     parser.add_argument("--no-watchdog", action="store_true", help="Disable auto-relaunch on missed heartbeat")
     parser.add_argument("--vip", type=str, default="", help="Roblox VIP link or share code to arm immediately at startup")
     parser.add_argument("--auto-arm", action="store_true", help="Auto-arm last saved VIP link on startup")
     parser.add_argument("--package", type=str, default="", help="Optional Android package name (e.g. com.roblox.client)")
     parser.add_argument("--force-stop", action="store_true", help="Run am force-stop on --package before relaunch (root/Shizuku)")
+    parser.add_argument("--crash-only", action="store_true", help="Only relaunch when Roblox crashes; ignore /join-vip requests while in-game")
     parser.add_argument("--no-replace", action="store_true", help="Do not auto-terminate an older bridge holding the port")
     args = parser.parse_args()
 
@@ -525,6 +570,7 @@ def main() -> None:
     with STATE_LOCK:
         STATE["package_name"] = (args.package or "").strip()
         STATE["force_stop"] = bool(args.force_stop)
+        STATE["crash_only"] = bool(args.crash_only)
         if args.vip:
             pid, lcode, scode = parse_vip_input(args.vip)
             uri = build_roblox_uri(pid, lcode, scode)
@@ -560,9 +606,11 @@ def main() -> None:
     print(f"  HelmHub ACX | Termux VIP Server Bridge v{VERSION} (Anti-Crash)")
     print(f"  Listening on http://127.0.0.1:{args.port} (PID {os.getpid()})")
     if not args.no_watchdog:
-        print(f"  Crash/Disconnect Watchdog: ON (timeout {int(args.timeout)}s, retry {int(WATCHDOG_RETRY_GAP)}s x2 moi lan, toi da {WATCHDOG_MAX_FAILS} lan)")
+        print(f"  Crash/Disconnect Watchdog: ON (timeout {int(args.timeout)}s, run {int(WATCHDOG_RUN_MODE_TIMEOUT)}s, retry {int(WATCHDOG_RETRY_GAP)}s x2, toi da {WATCHDOG_MAX_FAILS} lan)")
     else:
         print("  Crash/Disconnect Watchdog: OFF")
+    if args.crash_only:
+        print("  Mode: CRASH-ONLY (Chi mo lai khi vang Roblox, bo qua /join-vip khi dang choi)")
     print(f"  Status: {startup_status}")
     print("  Nho cap quyen 'Hien thi tren ung dung khac' + Tat toi uu pin cho Termux!")
     print("==============================================================")
