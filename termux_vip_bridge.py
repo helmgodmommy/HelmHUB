@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
-VERSION = "2.5"
+VERSION = "2.6"
 PORT = 18492
 DEBOUNCE_SEC = 18.0
 DEFAULT_JOIN_DELAY_SEC = 3.0
@@ -351,7 +351,9 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
             if parsed.path == "/join-vip":
                 with STATE_LOCK:
                     crash_only = bool(STATE.get("crash_only"))
-                if crash_only:
+                    last_mode = str(STATE.get("last_mode") or "")
+                is_force = (first("force") == "1")
+                if crash_only and not is_force and last_mode not in ("", "overworld", "lobby"):
                     self.send_json(200, {"ok": False, "status": "SKIPPED_CRASH_ONLY"})
                     return
                 place_id = first("placeId")
