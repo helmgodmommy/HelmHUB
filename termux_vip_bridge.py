@@ -9,14 +9,16 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+from urllib.request import urlopen
 
-VERSION = "2.2"
+VERSION = "2.3"
 PORT = 18492
 DEBOUNCE_SEC = 18.0
 DEFAULT_JOIN_DELAY_SEC = 3.0
@@ -27,6 +29,7 @@ WATCHDOG_MAX_FAILS = 8
 ALLOWED_HOSTS = ("127.0.0.1", "localhost")
 SUCCESS_HINTS = ("brought to the front", "intent has been delivered")
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".vip_bridge_state.json")
+PID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".vip_bridge.pid")
 
 STATE_LOCK = threading.Lock()
 STATE = {
@@ -209,6 +212,7 @@ def launch_android_uri(
 
 
 class QuietServer(ThreadingHTTPServer):
+    allow_reuse_address = True
     daemon_threads = True
 
     def handle_error(self, request, client_address) -> None:
@@ -254,7 +258,7 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
             first = lambda key: (qs.get(key, [""])[0] or "").strip()
 
             if parsed.path == "/health":
-                self.send_json(200, {"ok": True, "status": "OK", "platform": "termux", "version": VERSION})
+                self.send_json(200, {"ok": True, "status": "OK", "platform": "termux", "version": VERSION, "pid": os.getpid()})
                 return
 
             if parsed.path == "/status":
@@ -264,6 +268,8 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                     launch_at = STATE["last_launch_at"]
                     snap = {
                         "ok": True,
+                        "version": VERSION,
+                        "pid": os.getpid(),
                         "armed": STATE["armed"],
                         "target_uri": STATE["target_uri"],
                         "last_heartbeat_ago_sec": round(now - hb_at, 1) if hb_at > 0 else None,
@@ -411,6 +417,95 @@ def _watchdog_loop_inner(timeout_sec: float) -> None:
             launch_android_uri(uri_to_launch, 0.0, "watchdog", pkg, fstop)
 
 
+def read_pid_file() -> int:
+    try:
+        with open(PID_FILE, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except Exception:
+        return 0
+
+
+def write_pid_file() -> None:
+    try:
+        tmp = f"{PID_FILE}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+        os.replace(tmp, PID_FILE)
+    except Exception:
+        pass
+
+
+def remove_pid_file() -> None:
+    try:
+        if read_pid_file() == os.getpid():
+            os.remove(PID_FILE)
+    except Exception:
+        pass
+
+
+def probe_existing_bridge(port: int) -> dict:
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def terminate_old_pid(pid: int) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    killed = False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        killed = True
+    except Exception:
+        return False
+    time.sleep(0.4)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if sigkill is not None:
+        try:
+            os.kill(pid, sigkill)
+        except Exception:
+            pass
+    return killed
+
+
+def bind_server_with_replace(port: int, allow_replace: bool) -> QuietServer:
+    if allow_replace:
+        candidates = []
+        health = probe_existing_bridge(port)
+        if isinstance(health.get("pid"), int) and health["pid"] > 0:
+            candidates.append(health["pid"])
+        file_pid = read_pid_file()
+        if file_pid > 0 and file_pid not in candidates:
+            candidates.append(file_pid)
+        any_killed = False
+        for old_pid in candidates:
+            if terminate_old_pid(old_pid):
+                print(f"[VIP Bridge] Da tat Bridge cu (PID {old_pid}) de thay bang phien ban moi...")
+                any_killed = True
+        if any_killed:
+            time.sleep(0.35)
+
+    for attempt in range(8):
+        try:
+            return QuietServer(("127.0.0.1", port), VipBridgeHandler)
+        except OSError as exc:
+            if attempt < 7:
+                time.sleep(0.25)
+                continue
+            health = probe_existing_bridge(port)
+            if health.get("ok"):
+                old_ver = health.get("version", "?")
+                print(f"[VIP Bridge] ERROR: Cong {port} dang duoc Bridge v{old_ver} su dung ({exc}).")
+                print("[VIP Bridge] Chay lenh sau trong Termux de tat han ban cu roi chay lai:")
+                print("  kill -9 $(pgrep -f vip_bridge)")
+            else:
+                print(f"[VIP Bridge] ERROR: Khong mo duoc cong {port} ({exc}). Chay: kill -9 $(pgrep -f vip_bridge)")
+            raise SystemExit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="HelmHub ACX Termux VIP Bridge")
     parser.add_argument("--port", type=int, default=PORT, help="Local port (default: 18492)")
@@ -420,6 +515,7 @@ def main() -> None:
     parser.add_argument("--auto-arm", action="store_true", help="Auto-arm last saved VIP link on startup")
     parser.add_argument("--package", type=str, default="", help="Optional Android package name (e.g. com.roblox.client)")
     parser.add_argument("--force-stop", action="store_true", help="Run am force-stop on --package before relaunch (root/Shizuku)")
+    parser.add_argument("--no-replace", action="store_true", help="Do not auto-terminate an older bridge holding the port")
     args = parser.parse_args()
 
     acquire_termux_wakelock()
@@ -454,17 +550,15 @@ def main() -> None:
                 STATE["last_heartbeat_at"] = now
                 startup_status = f"Da khoi phuc & ARMED Link VIP cu: {saved['target_uri']}"
 
+    server = bind_server_with_replace(args.port, allow_replace=not args.no_replace)
+    write_pid_file()
+
     if not args.no_watchdog and args.timeout > 0:
         threading.Thread(target=watchdog_loop, args=(args.timeout,), daemon=True).start()
 
-    try:
-        server = QuietServer(("127.0.0.1", args.port), VipBridgeHandler)
-    except OSError as exc:
-        print(f"[VIP Bridge] ERROR: Khong mo duoc cong {args.port} ({exc}). Da co Bridge khac dang chay? Dung `pkill -f termux_vip_bridge` roi chay lai.")
-        raise SystemExit(1)
     print("==============================================================")
     print(f"  HelmHub ACX | Termux VIP Server Bridge v{VERSION} (Anti-Crash)")
-    print(f"  Listening on http://127.0.0.1:{args.port}")
+    print(f"  Listening on http://127.0.0.1:{args.port} (PID {os.getpid()})")
     if not args.no_watchdog:
         print(f"  Crash/Disconnect Watchdog: ON (timeout {int(args.timeout)}s, retry {int(WATCHDOG_RETRY_GAP)}s x2 moi lan, toi da {WATCHDOG_MAX_FAILS} lan)")
     else:
@@ -477,6 +571,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n[VIP Bridge] Stopped.")
     finally:
+        remove_pid_file()
         server.server_close()
 
 
