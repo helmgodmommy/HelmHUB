@@ -18,12 +18,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
-VERSION = "2.6"
+VERSION = "2.8"
 PORT = 18492
 DEBOUNCE_SEC = 18.0
 DEFAULT_JOIN_DELAY_SEC = 3.0
 WATCHDOG_DEFAULT_TIMEOUT = 120.0
 WATCHDOG_RUN_MODE_TIMEOUT = 240.0
+CRASH_CONFIRM_DELAY_SEC = 20.0
 WATCHDOG_RETRY_GAP = 45.0
 WATCHDOG_MAX_GAP = 600.0
 WATCHDOG_MAX_FAILS = 8
@@ -47,6 +48,7 @@ STATE = {
     "watchdog_fails": 0,
     "last_mode": "",
     "crash_only": False,
+    "saw_process_alive": False,
 }
 
 
@@ -145,6 +147,33 @@ def acquire_termux_wakelock() -> None:
             print(f"[VIP Bridge] Wake-lock warning: {exc}")
 
 
+def force_stop_roblox(package_name: str) -> None:
+    pkg = (package_name or "").strip() or "com.roblox.client"
+    kill_cmds = []
+    if shutil.which("am"):
+        kill_cmds.append(["am", "force-stop", pkg])
+        kill_cmds.append(["am", "kill", pkg])
+    if shutil.which("rish"):
+        kill_cmds.append(["rish", "-c", f"am force-stop {pkg}"])
+    if shutil.which("su"):
+        kill_cmds.append(["su", "-c", f"am force-stop {pkg}"])
+    if shutil.which("pkill"):
+        kill_cmds.append(["pkill", "-KILL", "-f", pkg])
+    for kcmd in kill_cmds:
+        try:
+            subprocess.run(
+                kcmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=4,
+                text=True,
+                errors="replace",
+            )
+        except Exception:
+            pass
+    print(f"[VIP Bridge] Da gui lenh kill Roblox ({pkg}).")
+
+
 def launch_android_uri(
     uri: str,
     delay_sec: float = 0.0,
@@ -157,19 +186,9 @@ def launch_android_uri(
         time.sleep(delay_sec)
 
     has_am = shutil.which("am") is not None
-    if force_stop and has_am and package_name:
-        try:
-            subprocess.run(
-                ["am", "force-stop", package_name],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=5,
-                text=True,
-                errors="replace",
-            )
-            time.sleep(0.8)
-        except Exception:
-            pass
+    if force_stop:
+        force_stop_roblox(package_name)
+        time.sleep(1.0)
 
     commands = []
     if has_am:
@@ -431,36 +450,45 @@ def _watchdog_loop_inner(timeout_sec: float) -> None:
         with STATE_LOCK:
             if not STATE["armed"] or not STATE["target_uri"]:
                 continue
-            elapsed = now - STATE["last_heartbeat_at"]
+            pkg = STATE["package_name"] or "com.roblox.client"
+        app_alive = is_android_app_running(pkg)
+        with STATE_LOCK:
+            if app_alive:
+                STATE["saw_process_alive"] = True
+            if not STATE["armed"] or not STATE["target_uri"]:
+                continue
             since_wd = now - STATE["last_watchdog_launch_at"]
-            mode_now = STATE.get("last_mode", "")
-            effective_timeout = max(timeout_sec, WATCHDOG_RUN_MODE_TIMEOUT) if mode_now not in ("", "overworld", "lobby") else timeout_sec
             retry_gap = min(WATCHDOG_MAX_GAP, WATCHDOG_RETRY_GAP * (2 ** min(STATE["watchdog_fails"], 5)))
-            if elapsed >= effective_timeout and since_wd >= retry_gap:
+            crashed_now = bool(STATE.get("saw_process_alive")) and (not app_alive)
+            if crashed_now and since_wd >= retry_gap:
                 if STATE["watchdog_fails"] >= WATCHDOG_MAX_FAILS:
                     STATE["armed"] = False
                     give_up = True
                 else:
                     uri_to_launch = STATE["target_uri"]
-                    STATE["watchdog_fails"] += 1
-                    fails = STATE["watchdog_fails"]
-                    STATE["last_watchdog_launch_at"] = now
-                    STATE["last_launch_at"] = now
-                    pkg = STATE["package_name"]
-                    fstop = STATE["force_stop"]
+                    pkg = STATE["package_name"] or "com.roblox.client"
+                    fstop = True
 
         if give_up:
-            print(f"[Watchdog] Da mo lai {WATCHDOG_MAX_FAILS} lan ma Script van khong gui heartbeat -> TAM DUNG watchdog.")
-            print("[Watchdog] Kiem tra: Script co chay & bat 'Auto-Return VIP'? Executor co cho HttpGet 127.0.0.1? Heartbeat moi se tu bat lai.")
+            print(f"[Watchdog] Da mo lai {WATCHDOG_MAX_FAILS} lan ma Roblox van crash -> TAM DUNG watchdog.")
         elif uri_to_launch:
-            if is_android_app_running(pkg):
-                with STATE_LOCK:
-                    STATE["last_heartbeat_at"] = time.monotonic()
-                    STATE["watchdog_fails"] = 0
-                print(f"[Watchdog] Roblox ({pkg or 'com.roblox.client'}) van dang chay -> Bo qua, KHONG keo vao PS!")
-            else:
-                print(f"[Watchdog] Khong nhan heartbeat > {int(timeout_sec)}s & khong thay app chay (Vang Roblox / Crash) -> Mo lai VIP! (lan {fails}/{WATCHDOG_MAX_FAILS})")
+            print(f"[Watchdog] Phat hien crash Roblox ({pkg}) -> Cho {int(CRASH_CONFIRM_DELAY_SEC)}s xac nhan roi kill & mo lai VIP...")
+            time.sleep(CRASH_CONFIRM_DELAY_SEC)
+            still_crashed = not is_android_app_running(pkg)
+            still_armed = False
+            with STATE_LOCK:
+                still_armed = bool(STATE["armed"] and STATE["target_uri"])
+                if still_crashed and still_armed:
+                    STATE["watchdog_fails"] += 1
+                    fails = STATE["watchdog_fails"]
+                    STATE["last_watchdog_launch_at"] = time.monotonic()
+                    STATE["last_launch_at"] = STATE["last_watchdog_launch_at"]
+                    STATE["saw_process_alive"] = False
+            if still_crashed and still_armed:
+                print(f"[Watchdog] Xac nhan sau {int(CRASH_CONFIRM_DELAY_SEC)}s van chua mo lai -> Kill Roblox, mo lai & vao VIP! (lan {fails}/{WATCHDOG_MAX_FAILS})")
                 launch_android_uri(uri_to_launch, 0.0, "watchdog", pkg, fstop)
+            else:
+                print("[Watchdog] Roblox da chay lai trong luc cho 20s -> Huy kill Roblox.")
 
 
 def read_pid_file() -> int:
