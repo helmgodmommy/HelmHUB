@@ -10,16 +10,22 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+VERSION = "2.2"
 PORT = 18492
 DEBOUNCE_SEC = 18.0
 DEFAULT_JOIN_DELAY_SEC = 3.0
 WATCHDOG_DEFAULT_TIMEOUT = 60.0
 WATCHDOG_RETRY_GAP = 45.0
+WATCHDOG_MAX_GAP = 600.0
+WATCHDOG_MAX_FAILS = 8
+ALLOWED_HOSTS = ("127.0.0.1", "localhost")
+SUCCESS_HINTS = ("brought to the front", "intent has been delivered")
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".vip_bridge_state.json")
 
 STATE_LOCK = threading.Lock()
@@ -34,6 +40,7 @@ STATE = {
     "last_watchdog_launch_at": 0.0,
     "package_name": "",
     "force_stop": False,
+    "watchdog_fails": 0,
 }
 
 
@@ -64,8 +71,9 @@ def parse_vip_input(raw: str):
 def save_persisted_state(place_id: str, link_code: str, share_code: str, target_uri: str) -> None:
     if not target_uri:
         return
+    tmp_path = STATE_FILE + ".tmp"
     try:
-        with open(STATE_FILE, "w", encoding="utf-8") as fh:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {
                     "place_id": place_id,
@@ -76,8 +84,12 @@ def save_persisted_state(place_id: str, link_code: str, share_code: str, target_
                 fh,
                 ensure_ascii=False,
             )
+        os.replace(tmp_path, STATE_FILE)
     except Exception:
-        pass
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
 
 
 def load_persisted_state() -> dict:
@@ -124,6 +136,7 @@ def launch_android_uri(
                 stderr=subprocess.PIPE,
                 timeout=5,
                 text=True,
+                errors="replace",
             )
             time.sleep(0.8)
         except Exception:
@@ -165,12 +178,14 @@ def launch_android_uri(
                 stderr=subprocess.PIPE,
                 timeout=8,
                 text=True,
+                errors="replace",
             )
             combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
             low = combined.lower()
-            if "background" in low or "not started" in low or "permission" in low:
+            delivered = any(hint in low for hint in SUCCESS_HINTS)
+            if not delivered and ("background" in low or "not started" in low or "permission" in low):
                 blocked_hint = True
-            failed = (
+            failed = (not delivered) and (
                 res.returncode != 0
                 or "error:" in low
                 or "exception" in low
@@ -193,26 +208,53 @@ def launch_android_uri(
     return False
 
 
+class QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        # Mặc định socketserver in nguyên traceback khi client đứt kết nối giữa chừng -> rất ồn trong Termux.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError, BrokenPipeError)):
+            return
+        print(f"[VIP Bridge] Loi ket noi {client_address}: {type(exc).__name__}: {exc}")
+
+
 class VipBridgeHandler(BaseHTTPRequestHandler):
+    timeout = 10  # Giải phóng thread nếu client treo giữa chừng
+
     def log_message(self, fmt: str, *args) -> None:
         return
 
     def send_json(self, code: int, payload: dict) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            # Executor đóng kết nối sớm (HttpGet timeout/đổi server) -> bỏ qua, không in traceback.
+            pass
+
+    def request_allowed(self) -> bool:
+        # Executor (HttpGet/request) không gửi Origin; chặn trang web trong trình duyệt & DNS-rebinding.
+        if self.headers.get("Origin"):
+            return False
+        host = (self.headers.get("Host") or "").split(":")[0].strip().lower()
+        return host in ALLOWED_HOSTS or host == ""
 
     def do_GET(self) -> None:
         try:
+            if not self.request_allowed():
+                self.send_json(403, {"ok": False, "error": "Forbidden"})
+                return
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
             first = lambda key: (qs.get(key, [""])[0] or "").strip()
 
             if parsed.path == "/health":
-                self.send_json(200, {"ok": True, "status": "OK", "platform": "termux"})
+                self.send_json(200, {"ok": True, "status": "OK", "platform": "termux", "version": VERSION})
                 return
 
             if parsed.path == "/status":
@@ -226,6 +268,7 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                         "target_uri": STATE["target_uri"],
                         "last_heartbeat_ago_sec": round(now - hb_at, 1) if hb_at > 0 else None,
                         "last_launch_ago_sec": round(now - launch_at, 1) if launch_at > 0 else None,
+                        "watchdog_fails": STATE["watchdog_fails"],
                     }
                 self.send_json(200, snap)
                 return
@@ -246,6 +289,7 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
 
                 saved_uri = ""
                 with STATE_LOCK:
+                    STATE["watchdog_fails"] = 0
                     if now > STATE["last_heartbeat_at"]:
                         STATE["last_heartbeat_at"] = now
                     if uri:
@@ -285,6 +329,7 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                 now = time.monotonic()
                 pkg = ""
                 fstop = False
+                debounced = False
                 with STATE_LOCK:
                     STATE["target_uri"] = uri
                     STATE["place_id"] = place_id
@@ -292,12 +337,16 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                     STATE["share_code"] = share_code
                     STATE["armed"] = True
                     STATE["last_heartbeat_at"] = now + delay_sec + 15.0
+                    STATE["watchdog_fails"] = 0
                     pkg = STATE["package_name"]
                     fstop = STATE["force_stop"]
                     if (now - STATE["last_launch_at"]) < DEBOUNCE_SEC:
-                        self.send_json(200, {"ok": True, "status": "OK_DEBOUNCED", "uri": uri})
-                        return
-                    STATE["last_launch_at"] = now
+                        debounced = True
+                    else:
+                        STATE["last_launch_at"] = now
+                if debounced:
+                    self.send_json(200, {"ok": True, "status": "OK_DEBOUNCED", "uri": uri})
+                    return
 
                 save_persisted_state(place_id, link_code, share_code, uri)
                 threading.Thread(
@@ -309,31 +358,56 @@ class VipBridgeHandler(BaseHTTPRequestHandler):
                 return
 
             self.send_json(404, {"ok": False, "error": "Not Found"})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            return
         except Exception as exc:
+            print(f"[VIP Bridge] Loi xu ly request {self.path!r}: {type(exc).__name__}: {exc}")
             self.send_json(500, {"ok": False, "error": str(exc)})
 
 
 def watchdog_loop(timeout_sec: float) -> None:
+    # Supervisor: nếu vòng watchdog nội bộ ném lỗi bất ngờ thì in ra rồi chạy lại, không để thread chết im lặng.
+    while True:
+        try:
+            _watchdog_loop_inner(timeout_sec)
+        except Exception as exc:
+            print(f"[Watchdog] Loi bat ngo: {type(exc).__name__}: {exc} -> khoi dong lai watchdog sau 5s")
+            time.sleep(5.0)
+
+
+def _watchdog_loop_inner(timeout_sec: float) -> None:
     while True:
         time.sleep(5.0)
         now = time.monotonic()
         uri_to_launch = ""
         pkg = ""
         fstop = False
+        give_up = False
+        fails = 0
         with STATE_LOCK:
             if not STATE["armed"] or not STATE["target_uri"]:
                 continue
             elapsed = now - STATE["last_heartbeat_at"]
             since_wd = now - STATE["last_watchdog_launch_at"]
-            if elapsed >= timeout_sec and since_wd >= WATCHDOG_RETRY_GAP:
-                uri_to_launch = STATE["target_uri"]
-                STATE["last_watchdog_launch_at"] = now
-                STATE["last_launch_at"] = now
-                pkg = STATE["package_name"]
-                fstop = STATE["force_stop"]
+            retry_gap = min(WATCHDOG_MAX_GAP, WATCHDOG_RETRY_GAP * (2 ** min(STATE["watchdog_fails"], 5)))
+            if elapsed >= timeout_sec and since_wd >= retry_gap:
+                if STATE["watchdog_fails"] >= WATCHDOG_MAX_FAILS:
+                    STATE["armed"] = False
+                    give_up = True
+                else:
+                    uri_to_launch = STATE["target_uri"]
+                    STATE["watchdog_fails"] += 1
+                    fails = STATE["watchdog_fails"]
+                    STATE["last_watchdog_launch_at"] = now
+                    STATE["last_launch_at"] = now
+                    pkg = STATE["package_name"]
+                    fstop = STATE["force_stop"]
 
-        if uri_to_launch:
-            print(f"[Watchdog] Khong nhan heartbeat > {int(timeout_sec)}s (Vang game / Crash) -> Mo lai VIP!")
+        if give_up:
+            print(f"[Watchdog] Da mo lai {WATCHDOG_MAX_FAILS} lan ma Script van khong gui heartbeat -> TAM DUNG watchdog.")
+            print("[Watchdog] Kiem tra: Script co chay & bat 'Auto-Return VIP'? Executor co cho HttpGet 127.0.0.1? Heartbeat moi se tu bat lai.")
+        elif uri_to_launch:
+            print(f"[Watchdog] Khong nhan heartbeat > {int(timeout_sec)}s (Vang game / Crash) -> Mo lai VIP! (lan {fails}/{WATCHDOG_MAX_FAILS})")
             launch_android_uri(uri_to_launch, 0.0, "watchdog", pkg, fstop)
 
 
@@ -383,12 +457,16 @@ def main() -> None:
     if not args.no_watchdog and args.timeout > 0:
         threading.Thread(target=watchdog_loop, args=(args.timeout,), daemon=True).start()
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), VipBridgeHandler)
+    try:
+        server = QuietServer(("127.0.0.1", args.port), VipBridgeHandler)
+    except OSError as exc:
+        print(f"[VIP Bridge] ERROR: Khong mo duoc cong {args.port} ({exc}). Da co Bridge khac dang chay? Dung `pkill -f termux_vip_bridge` roi chay lai.")
+        raise SystemExit(1)
     print("==============================================================")
-    print("  HelmHub ACX | Termux VIP Server Bridge v2.1 (Anti-Crash)")
+    print(f"  HelmHub ACX | Termux VIP Server Bridge v{VERSION} (Anti-Crash)")
     print(f"  Listening on http://127.0.0.1:{args.port}")
     if not args.no_watchdog:
-        print(f"  Crash/Disconnect Watchdog: ON (timeout {int(args.timeout)}s, retry {int(WATCHDOG_RETRY_GAP)}s)")
+        print(f"  Crash/Disconnect Watchdog: ON (timeout {int(args.timeout)}s, retry {int(WATCHDOG_RETRY_GAP)}s x2 moi lan, toi da {WATCHDOG_MAX_FAILS} lan)")
     else:
         print("  Crash/Disconnect Watchdog: OFF")
     print(f"  Status: {startup_status}")
