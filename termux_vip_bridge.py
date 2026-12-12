@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
-VERSION = "2.8"
+VERSION = "2.9"
 PORT = 18492
 DEBOUNCE_SEC = 18.0
 DEFAULT_JOIN_DELAY_SEC = 3.0
@@ -459,7 +459,11 @@ def _watchdog_loop_inner(timeout_sec: float) -> None:
                 continue
             since_wd = now - STATE["last_watchdog_launch_at"]
             retry_gap = min(WATCHDOG_MAX_GAP, WATCHDOG_RETRY_GAP * (2 ** min(STATE["watchdog_fails"], 5)))
-            crashed_now = bool(STATE.get("saw_process_alive")) and (not app_alive)
+            last_mode = str(STATE.get("last_mode") or "")
+            active_timeout = WATCHDOG_RUN_MODE_TIMEOUT if last_mode not in ("", "overworld", "lobby") else timeout_sec
+            hb_at = float(STATE.get("last_heartbeat_at") or 0.0)
+            heartbeat_fresh = (hb_at > 0.0 and (now - hb_at) < active_timeout)
+            crashed_now = (not heartbeat_fresh) and bool(STATE.get("saw_process_alive")) and (not app_alive)
             if crashed_now and since_wd >= retry_gap:
                 if STATE["watchdog_fails"] >= WATCHDOG_MAX_FAILS:
                     STATE["armed"] = False
@@ -478,17 +482,24 @@ def _watchdog_loop_inner(timeout_sec: float) -> None:
             still_armed = False
             with STATE_LOCK:
                 still_armed = bool(STATE["armed"] and STATE["target_uri"])
+                now2 = time.monotonic()
+                last_mode2 = str(STATE.get("last_mode") or "")
+                active_timeout2 = WATCHDOG_RUN_MODE_TIMEOUT if last_mode2 not in ("", "overworld", "lobby") else timeout_sec
+                hb_at2 = float(STATE.get("last_heartbeat_at") or 0.0)
+                hb_fresh2 = (hb_at2 > 0.0 and (now2 - hb_at2) < active_timeout2)
+                if hb_fresh2:
+                    still_crashed = False
                 if still_crashed and still_armed:
                     STATE["watchdog_fails"] += 1
                     fails = STATE["watchdog_fails"]
-                    STATE["last_watchdog_launch_at"] = time.monotonic()
+                    STATE["last_watchdog_launch_at"] = now2
                     STATE["last_launch_at"] = STATE["last_watchdog_launch_at"]
                     STATE["saw_process_alive"] = False
             if still_crashed and still_armed:
                 print(f"[Watchdog] Xac nhan sau {int(CRASH_CONFIRM_DELAY_SEC)}s van chua mo lai -> Kill Roblox, mo lai & vao VIP! (lan {fails}/{WATCHDOG_MAX_FAILS})")
                 launch_android_uri(uri_to_launch, 0.0, "watchdog", pkg, fstop)
             else:
-                print("[Watchdog] Roblox da chay lai trong luc cho 20s -> Huy kill Roblox.")
+                print("[Watchdog] Roblox da chay lai / con heartbeat trong luc cho 20s -> Huy kill Roblox.")
 
 
 def read_pid_file() -> int:
