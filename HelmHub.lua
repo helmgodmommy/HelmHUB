@@ -1,5 +1,5 @@
--- HelmHub | Minimal Game Loader v2.0
-local LOADER_VERSION = "2.0"
+-- HelmHub | Minimal Game Loader v2.1
+local LOADER_VERSION = "2.1"
 if not game:IsLoaded() then
     pcall(function() game.Loaded:Wait() end)
 end
@@ -12,6 +12,13 @@ end
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local StarterGui = game:GetService("StarterGui")
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if env and env.__HelmHubLoadingJob == game.JobId and (os.clock() - (env.__HelmHubLoadingAt or 0)) < 6 then
+    return
+end
+if env then
+    env.__HelmHubLoadingJob = game.JobId
+    env.__HelmHubLoadingAt = os.clock()
+end
 
 local GITHUB_BASE = "https://raw.githubusercontent.com/helmgodmommy/HelmHUB/main/"
 local LOCAL_BASE = "http://127.0.0.1:8000/"
@@ -171,6 +178,10 @@ task.spawn(function()
     local p = game:GetService("Players")
     while not p.LocalPlayer do task.wait(0.1) end
     task.wait(1.5)
+    local e = (typeof(getgenv) == "function" and getgenv()) or _G
+    if e and e.__HelmHubLoadingJob == game.JobId and (os.clock() - (e.__HelmHubLoadingAt or 0)) < 30 then
+        return
+    end
     _G.DevMode = %s
     _G.StartHidden = %s
     local s = nil
