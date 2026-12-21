@@ -1,5 +1,5 @@
--- HelmHub | Minimal Game Loader v2.1
-local LOADER_VERSION = "2.1"
+-- HelmHub | Minimal Game Loader v2.2
+local LOADER_VERSION = "2.2"
 if not game:IsLoaded() then
     pcall(function() game.Loaded:Wait() end)
 end
@@ -177,7 +177,7 @@ task.spawn(function()
     if not game:IsLoaded() then pcall(function() game.Loaded:Wait() end) end
     local p = game:GetService("Players")
     while not p.LocalPlayer do task.wait(0.1) end
-    task.wait(1.5)
+    task.wait(2.5)
     local e = (typeof(getgenv) == "function" and getgenv()) or _G
     if e and e.__HelmHubLoadingJob == game.JobId and (os.clock() - (e.__HelmHubLoadingAt or 0)) < 30 then
         return
