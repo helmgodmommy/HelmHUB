@@ -1,5 +1,5 @@
--- HelmHub | Minimal Game Loader v2.2
-local LOADER_VERSION = "2.2"
+-- HelmHub | Minimal Game Loader v2.3
+local LOADER_VERSION = "2.3"
 if not game:IsLoaded() then
     pcall(function() game.Loaded:Wait() end)
 end
@@ -160,7 +160,6 @@ end
 _G.HelmGameName = target.Name
 if env then
     env.HelmGameName = target.Name
-    env.__HelmLaunchedByLoader = true
 end
 
 -- Tự chạy lại HelmHub khi chuyển server / vào trận (chỉ xếp hàng 1 lần)
@@ -179,6 +178,7 @@ task.spawn(function()
     while not p.LocalPlayer do task.wait(0.1) end
     task.wait(2.5)
     local e = (typeof(getgenv) == "function" and getgenv()) or _G
+    if e and e.__HelmDisableAutoReload == true then return end
     if e and e.__HelmHubLoadingJob == game.JobId and (os.clock() - (e.__HelmHubLoadingAt or 0)) < 30 then
         return
     end
@@ -202,7 +202,10 @@ task.spawn(function()
 end)
 ]], devFlag, hidFlag, LOCAL_BASE, GITHUB_BASE)
     local okQ = pcall(qot, qPayload)
-    if okQ then env.__HelmTeleportQueueArmed = true end
+    if okQ then
+        env.__HelmTeleportQueueArmed = true
+        env.__HelmLaunchedByLoader = true
+    end
 end
 
 local runFn = FetchScript(target)
