@@ -1,5 +1,5 @@
--- HelmHub | Minimal Game Loader v2.3
-local LOADER_VERSION = "2.3"
+-- HelmHub | Minimal Game Loader v2.4
+local LOADER_VERSION = "2.4"
 if not game:IsLoaded() then
     pcall(function() game.Loaded:Wait() end)
 end
@@ -12,7 +12,7 @@ end
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local StarterGui = game:GetService("StarterGui")
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
-if env and env.__HelmHubLoadingJob == game.JobId and (os.clock() - (env.__HelmHubLoadingAt or 0)) < 6 then
+if env and env.__HelmHubLoadingJob == game.JobId and (env.__HelmAIRunning == true or (os.clock() - (env.__HelmHubLoadingAt or 0)) < 15) then
     return
 end
 if env then
@@ -179,8 +179,10 @@ task.spawn(function()
     task.wait(2.5)
     local e = (typeof(getgenv) == "function" and getgenv()) or _G
     if e and e.__HelmDisableAutoReload == true then return end
-    if e and e.__HelmHubLoadingJob == game.JobId and (os.clock() - (e.__HelmHubLoadingAt or 0)) < 30 then
-        return
+    if e and (e.__HelmAIRunning == true or e.__HelmHubLoadingJob == game.JobId) then
+        if e.__HelmAILoadJob == game.JobId or e.__HelmHubLoadingJob == game.JobId then
+            return
+        end
     end
     _G.DevMode = %s
     _G.StartHidden = %s
