@@ -1,5 +1,5 @@
--- HelmHub | Minimal Game Loader v2.4
-local LOADER_VERSION = "2.4"
+-- HelmHub | Minimal Game Loader v2.6
+local LOADER_VERSION = "2.6"
 if not game:IsLoaded() then
     pcall(function() game.Loaded:Wait() end)
 end
@@ -12,18 +12,51 @@ end
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local StarterGui = game:GetService("StarterGui")
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
-if env and env.__HelmHubLoadingJob == game.JobId and (env.__HelmAIRunning == true or (os.clock() - (env.__HelmHubLoadingAt or 0)) < 15) then
+local placeId = game.PlaceId
+local gameId = game.GameId
+local curJobId = tostring(game.JobId or "")
+local jobKey = tostring(placeId) .. ":" .. curJobId
+
+local function IsPlaceAlreadyActive()
+    if not env then return false end
+    if env.__HelmHubActiveJob == jobKey then
+        return true
+    end
+    if env.__HelmHubLoadingJob == jobKey and (os.clock() - (tonumber(env.__HelmHubLoadingAt) or 0)) < 30 then
+        return true
+    end
+    if env.__HelmACXActive == true then
+        return true
+    end
+    if env.__HelmADBootingJob == jobKey and (os.clock() - (tonumber(env.__HelmADBootingAt) or 0)) < 15 then
+        return true
+    end
+    if env.__HelmADActive == true and env.__HelmADBootPlaceId == placeId and tostring(env.__HelmADBootJobId or "") == curJobId then
+        return true
+    end
+    if env.__HelmAIRunning == true and tostring(env.__HelmAILoadJob or "") == curJobId then
+        return true
+    end
+    return false
+end
+
+if IsPlaceAlreadyActive() then
     return
 end
-if env then
-    env.__HelmHubLoadingJob = game.JobId
-    env.__HelmHubLoadingAt = os.clock()
+
+env.__HelmHubLoadingJob = jobKey
+env.__HelmHubLoadingAt = os.clock()
+env.HelmHubBootId = tostring(os.clock()) .. "_" .. tostring(math.random(1000, 9999))
+
+local function ClearLoadingLock()
+    if env and env.__HelmHubLoadingJob == jobKey then
+        env.__HelmHubLoadingJob = nil
+        env.__HelmHubLoadingAt = nil
+    end
 end
 
 local GITHUB_BASE = "https://raw.githubusercontent.com/helmgodmommy/HelmHUB/main/"
 local LOCAL_BASE = "http://127.0.0.1:8000/"
-local placeId = game.PlaceId
-local gameId = game.GameId
 
 -- Chỉ đăng ký đúng các game đang hỗ trợ (khớp nghiêm ngặt PlaceId / GameId / Signature)
 local Games = {
@@ -104,6 +137,15 @@ local function CleanLua(raw)
     return raw
 end
 
+local function TryCompile(body)
+    local src = CleanLua(body)
+    if not src then return nil end
+    local fn, err = loadstring(src)
+    if fn then return fn end
+    warn("[HelmHub] loadstring error:", err)
+    return nil
+end
+
 local function FetchScript(gameCfg)
     local isDev = (_G.DevMode == true) or (env and env.DevMode == true)
     local paths = { gameCfg.Path }
@@ -112,11 +154,8 @@ local function FetchScript(gameCfg)
     if isDev then
         for _, p in ipairs(paths) do
             local ok, body = pcall(game.HttpGet, game, LOCAL_BASE .. p .. "?t=" .. tostring(os.clock()))
-            local src = ok and CleanLua(body)
-            if src then
-                local fn, err = loadstring(src)
-                if fn then return fn else warn("[HelmHub] loadstring error:", err) end
-            end
+            local fn = ok and TryCompile(body)
+            if fn then return fn end
         end
     end
 
@@ -125,28 +164,24 @@ local function FetchScript(gameCfg)
             local okEx, ex = pcall(isfile, p)
             if okEx and ex then
                 local okRd, body = pcall(readfile, p)
-                local src = okRd and CleanLua(body)
-                if src then
-                    local fn, err = loadstring(src)
-                    if fn then return fn else warn("[HelmHub] loadstring error:", err) end
-                end
+                local fn = okRd and TryCompile(body)
+                if fn then return fn end
             end
         end
     end
 
+    local cacheBust = tostring(math.floor(os.time() / 60))
     for _, p in ipairs(paths) do
-        local ok, body = pcall(game.HttpGet, game, GITHUB_BASE .. p .. "?t=" .. tostring(math.floor(os.time() / 60)))
-        local src = ok and CleanLua(body)
-        if src then
-            local fn, err = loadstring(src)
-            if fn then return fn else warn("[HelmHub] loadstring error:", err) end
-        end
+        local ok, body = pcall(game.HttpGet, game, GITHUB_BASE .. p .. "?t=" .. cacheBust)
+        local fn = ok and TryCompile(body)
+        if fn then return fn end
     end
     return nil
 end
 
 local target = DetectGame()
 if not target then
+    ClearLoadingLock()
     pcall(function()
         StarterGui:SetCore("SendNotification", {
             Title = "HelmHub v" .. LOADER_VERSION,
@@ -178,9 +213,16 @@ task.spawn(function()
     while not p.LocalPlayer do task.wait(0.1) end
     task.wait(2.5)
     local e = (typeof(getgenv) == "function" and getgenv()) or _G
-    if e and e.__HelmDisableAutoReload == true then return end
-    if e and (e.__HelmAIRunning == true or e.__HelmHubLoadingJob == game.JobId) then
-        if e.__HelmAILoadJob == game.JobId or e.__HelmHubLoadingJob == game.JobId then
+    if e then
+        if e.__HelmDisableAutoReload == true then return end
+        local jid = tostring(game.JobId or "")
+        local jkey = tostring(game.PlaceId) .. ":" .. jid
+        if e.__HelmHubActiveJob == jkey
+            or e.__HelmHubLoadingJob == jkey
+            or e.__HelmADBootingJob == jkey
+            or e.__HelmACXActive == true
+            or (e.__HelmADActive == true and tostring(e.__HelmADBootJobId or "") == jid)
+            or (e.__HelmAIRunning == true and tostring(e.__HelmAILoadJob or "") == jid) then
             return
         end
     end
@@ -212,11 +254,17 @@ end
 
 local runFn = FetchScript(target)
 if not runFn then
+    ClearLoadingLock()
     warn("[HelmHub] Không thể tải script cho: " .. tostring(target.Name))
     return
 end
 
 local ok, err = pcall(runFn)
+ClearLoadingLock()
 if not ok then
     warn("[HelmHub] Lỗi chạy " .. tostring(target.Name) .. ":", err)
+    return
+end
+if env then
+    env.__HelmHubActiveJob = jobKey
 end
