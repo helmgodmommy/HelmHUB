@@ -1,5 +1,5 @@
--- HelmHub | Minimal Game Loader v2.6
-local LOADER_VERSION = "2.6"
+-- HelmHub | Minimal Game Loader v3.0
+local LOADER_VERSION = "3.0"
 if not game:IsLoaded() then
     pcall(function() game.Loaded:Wait() end)
 end
@@ -35,6 +35,9 @@ local function IsPlaceAlreadyActive()
         return true
     end
     if env.__HelmAIRunning == true and tostring(env.__HelmAILoadJob or "") == curJobId then
+        return true
+    end
+    if env.__HelmUTDXActive == true then
         return true
     end
     return false
@@ -94,13 +97,7 @@ local Games = {
         Path = "games/AnimeIncursions.lua",
         AltPaths = { "obfuscator/games/AnimeIncursions.lua" },
         PlaceIds = {
-            [98761131900777] = true,
-            [75538150505228] = true,
-            [115064673448500] = true,
-            [71732073312122] = true,
-            [82880906748524] = true,
-            [88028701957615] = true,
-            [90131672664037] = true
+            [98761131900777] = true
         },
         UniverseIds = { [10788632072] = true },
         Check = function()
@@ -109,6 +106,21 @@ local Games = {
             local wd = ReplicatedStorage:FindFirstChild("WaveDefense")
             return (lui ~= nil and lui:FindFirstChild("Remotes") ~= nil)
                 and ((st ~= nil and st:FindFirstChild("Remotes") ~= nil) or (wd ~= nil and wd:FindFirstChild("Remotes") ~= nil))
+        end
+    },
+    {
+        Name = "Universal Tower Defense X",
+        Path = "games/UniversalTowerDefenseX.lua",
+        AltPaths = { "obfuscator/games/UniversalTowerDefenseX.lua" },
+        PlaceIds = {
+            [133410800847665] = true,
+            [106402284955512] = true
+        },
+        UniverseIds = { [7488190691] = true },
+        Check = function()
+            return ReplicatedStorage:FindFirstChild("BytenetStorage") ~= nil
+                and ReplicatedStorage:FindFirstChild("Packages") ~= nil
+                and ReplicatedStorage:FindFirstChild("Shared") ~= nil
         end
     }
 }
@@ -222,7 +234,8 @@ task.spawn(function()
             or e.__HelmADBootingJob == jkey
             or e.__HelmACXActive == true
             or (e.__HelmADActive == true and tostring(e.__HelmADBootJobId or "") == jid)
-            or (e.__HelmAIRunning == true and tostring(e.__HelmAILoadJob or "") == jid) then
+            or (e.__HelmAIRunning == true and tostring(e.__HelmAILoadJob or "") == jid)
+            or e.__HelmUTDXActive == true then
             return
         end
     end
